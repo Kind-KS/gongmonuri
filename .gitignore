@@ -1,0 +1,14 @@
+# 수집 스크립트 부산물
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 로컬 미리보기·실험
+scrape-report.json
+.DS_Store
+.vscode/
+.idea/
+
+# 수집 실패 로그
+*.log
