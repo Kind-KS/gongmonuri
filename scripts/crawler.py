@@ -482,8 +482,22 @@ def _clean(s):
     return re.sub(r"[\s\u00a0]+", " ", v).strip()
 
 
+# Next.js flight(자체 JSON) 조각이 본문 문자열 안에 섞여 들어오는 경우가 있다
+# (예: 시상내역 끝에 "}}]}]}],"$L4c"]}… ). 그 앞까지만 남긴다.
+_FLIGHT_ARTIFACT = re.compile(
+    r'(?:\\?"\}\}|\}\}\]|\]\}\]|\\?"\$L[0-9a-z]{0,3}|[0-9a-z]{1,3}:\[\\?"\$)')
+
+
+def _deflight(s):
+    v = str(s)
+    m = _FLIGHT_ARTIFACT.search(v)
+    if m:
+        v = v[: m.start()]
+    return v.replace('\\"', '"').replace('\\/', '/').replace('\\n', ' ')
+
+
 def cut(s, n):
-    v = _clean(s)
+    v = _clean(_deflight(s))
     if v in ("없음", "없슴", "미정", "-", "N/A"):
         return None
     return v[:n] if v and len(v) > n else (v or None)
@@ -1160,7 +1174,7 @@ def enrich_superookie(item):
 
 
 def _plain(pattern, raw):
-    txt = html_mod.unescape(pattern.sub(" ", raw or ""))
+    txt = _deflight(html_mod.unescape(pattern.sub(" ", raw or "")))
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt or None
 
