@@ -41,29 +41,20 @@ python3 scripts/scrape_contests.py --sources thinkgood --pages 1 --no-enrich   #
 - 상세 페이지(요약·대상·시상·포스터)는 하루 한 번까지만 다시 열어 채웁니다.
 - 개인정보·API 키·비밀번호는 쓰지 않습니다. 공개된 공고 페이지만 읽습니다.
 
-## GitHub 에 올리기
+## 주소
 
-이 폴더는 이미 `git init` 과 첫 커밋이 되어 있습니다(원격은 아직 없음).
-
-```bash
-git remote add origin https://github.com/<계정>/<저장소>.git
-git branch -M main
-git push -u origin main
-```
-
-- **Public 저장소**로 두면 Actions 실행 시간이 무제한 무료입니다(Private 은 월 2,000분, 이 작업은 월 100~200분).
+- 사이트: **<https://gongmonuri.vercel.app>**
+- 저장소: <https://github.com/Kind-KS/gongmonuri> (Public — Actions 실행 시간 무제한 무료)
 - 공개 저장소에 올려도 되는 것은 공개 공고 정보와 코드뿐입니다. 키·토큰은 이 저장소에 없습니다.
-- 올린 뒤 저장소 **Actions** 탭에서 `공모전 수집 → Vercel 재배포` 를 한 번 `Run workflow` 로 실행해 보세요.
 - 스케줄은 UTC 기준 `0 21,5,11 * * *` = 한국시간 06:00 · 14:00 · 20:00 입니다. GitHub 사정으로 수 분~수십 분 늦을 수 있습니다.
 
-## Vercel 에 배포
+## 배포
 
-1. [vercel.com](https://vercel.com) → **Add New… → Project** → 방금 만든 GitHub 저장소 선택
-2. Framework Preset **Other**, Build Command·Output Directory **비워 두기** (정적 파일 그대로 배포)
-3. **Deploy** → `https://<프로젝트>.vercel.app` 주소가 나옵니다
-4. 이후 Actions 가 `data/contests.json` 을 커밋하면 Vercel 이 자동으로 다시 배포합니다
+Vercel **Hobby(무료)** 프로젝트 `gongmonuri` 가 이 저장소의 `main` 브랜치와 연결되어 있습니다.
 
-Vercel 무료(Hobby) 플랜은 개인·비상업용입니다. 이 사이트는 광고·결제 없이 개인이 쓰는 용도입니다.
+- Framework Preset **Other**, Build Command·Output Directory 비움 (정적 파일 그대로 배포)
+- `main` 에 커밋이 올라오면 Vercel 이 자동으로 다시 배포합니다 — Actions 가 `data/contests.json` 을 갱신하면 화면도 따라 갱신됩니다.
+- Vercel 무료(Hobby) 플랜은 개인·비상업용입니다. 이 사이트는 광고·결제 없이 개인이 쓰는 용도입니다.
 
 ## 화면 기능
 
