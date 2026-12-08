@@ -1,0 +1,61 @@
+name: 공모전 수집 → Vercel 재배포
+
+# 하루 3회(한국시간 06:00 · 14:00 · 20:00) 공모전 공고를 다시 모아
+# data/contests.json 이 바뀌었을 때만 커밋한다.
+# 커밋이 올라가면 Vercel 이 GitHub 저장소를 보고 자동으로 다시 배포한다.
+on:
+  schedule:
+    - cron: '0 21,5,11 * * *'      # UTC 21:00=KST 06:00, 05:00=14:00, 11:00=20:00
+  workflow_dispatch:                # 저장소 Actions 탭에서 직접 실행
+
+permissions:
+  contents: write                   # data/contests.json 커밋·푸시
+
+concurrency:
+  group: scrape-contests
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: 저장소 받기
+        uses: actions/checkout@v4
+
+      - name: 파이썬 준비
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: 필요한 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: 공모전 수집
+        run: python scripts/scrape_contests.py --report scrape-report.json
+
+      - name: 수집 결과 요약
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path('scrape-report.json')
+          if p.exists():
+              d = json.loads(p.read_text(encoding='utf-8'))
+              print(f"접수중 {d['total']}건 · {d['elapsed']}초 · {d['generated']}")
+              for s in d['sources']:
+                  print(f"  - {s['name']}: {s['count']}건")
+          PY
+
+      - name: 바뀐 내용만 커밋
+        run: |
+          git config user.name "gongmonuri-bot"
+          git config user.email "gongmonuri-bot@users.noreply.github.com"
+          if git diff --quiet -- data/contests.json; then
+            echo "바뀐 공고가 없어 커밋하지 않습니다."
+            exit 0
+          fi
+          git add data/contests.json
+          git commit -m "chore(data): 공모전 목록 자동 갱신 $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M')"
+          git push
