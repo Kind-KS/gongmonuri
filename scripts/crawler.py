@@ -25,6 +25,8 @@ import urllib.parse
 import requests
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
+# 상세 팝업에 보여 줄 본문 길이(한 줄로 이어 붙인 텍스트 기준)
+SUMMARY_MAX = 700
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
@@ -489,6 +491,8 @@ _FLIGHT_ARTIFACT = re.compile(
 
 
 def _deflight(s):
+    if s is None:
+        return ""                        # str(None)='None' 이 값으로 저장되던 버그 방지
     v = str(s)
     m = _FLIGHT_ARTIFACT.search(v)
     if m:
@@ -496,11 +500,26 @@ def _deflight(s):
     return v.replace('\\"', '"').replace('\\/', '/').replace('\\n', ' ')
 
 
+# 값이 없다는 뜻으로 사이트가 찍어 두는 문자열(그대로 저장되면 화면에 'None'이 보인다)
+EMPTY_TEXT = {"없음", "없슴", "미정", "미상", "-", "--", "n/a", "none", "null", "undefined", "nan"}
+
+
 def cut(s, n):
-    v = _clean(_deflight(s))
-    if v in ("없음", "없슴", "미정", "-", "N/A"):
+    if s is None:
         return None
-    return v[:n] if v and len(v) > n else (v or None)
+    v = _clean(_deflight(s))
+    if not v or v.lower() in EMPTY_TEXT:
+        return None
+    return v[:n].rstrip() if len(v) > n else v
+
+
+def tidy_list(s):
+    """'누구나 , 유치원 , 초등학생' 처럼 벌어진 쉼표를 다듬는다."""
+    v = cut(s, 400)
+    if not v:
+        return None
+    v = re.sub(r"\s*,\s*", ", ", v)
+    return re.sub(r"(?:,\s*)+$", "", v).strip() or None
 
 
 # =====================================================================
@@ -586,9 +605,9 @@ def make_item(source_key, cid, title, organizer=None, source_url=None, field_tex
         "source_url": source_url,
         "officialUrl": normalize_url(official_url) if official_url else None,
         "category_text": cut(" ".join(str(t) for t in field_texts if t), 120),
-        "target": cut(target, 160),
-        "award": cut(award, 120),
-        "summary": cut(summary, 400),
+        "target": cut(tidy_list(target), 160),
+        "award": cut(award, 160),
+        "summary": cut(summary, SUMMARY_MAX),
         "image_url": image_url,
         "start": iso(start),
         "end": iso(end),
@@ -720,11 +739,14 @@ def enrich_wevity(item):
             img_src = urllib.parse.urljoin(WEVITY_BASE, im.attr("src"))
     start, end = parse_range(info.get("접수기간") or info.get("모집기간"))
     award = " · ".join(v for v in (info.get("총 상금"), info.get("1등 상금")) if v and v != "0원")
+    summary = body.text() if body else None
+    if summary and summary.startswith(item.get("title") or "\x00"):
+        summary = summary[len(item["title"]):]      # 본문이 제목으로 시작하면 중복을 덜어낸다
     return {
         "organizer": cut(info.get("주최/주관") or info.get("주최"), 120),
-        "target": cut(info.get("응모대상"), 160),
-        "award": cut(award, 120),
-        "summary": cut(body.text() if body else None, 400),
+        "target": cut(tidy_list(info.get("응모대상")), 160),
+        "award": cut(award, 160),
+        "summary": cut(summary, SUMMARY_MAX),
         "start": iso(start),
         "end": iso(end),
         "officialUrl": homepage,
@@ -855,17 +877,17 @@ def enrich_contestkorea(item):
         im = top.find("img")
         if im and im.attr("src"):
             image = urllib.parse.urljoin(CK_BASE, im.attr("src"))
-    summary = _ck_section(root, "공모주제") or _ck_section(root, "3줄 요약")
+    summary = (_ck_section(root, "3줄 요약") or _ck_section(root, "공모주제")
+               or _ck_section(root, "공모 내용"))
     if not summary:
-        p = root.find("div", cls="view_detail_area")
-        p = p.find("p") if p else None
-        summary = p.text() if p else None
+        body = root.find("div", cls="txt")
+        summary = body.text() if body else None
     start, end = parse_range(info.get("접수기간") or info.get("모집기간"))
     return {
         "organizer": cut(info.get("주최 . 주관") or info.get("주최·주관") or info.get("주최"), 120),
-        "target": cut(info.get("참가대상") or info.get("응모대상"), 160),
-        "award": cut(info.get("시상내역"), 120),
-        "summary": cut(summary, 400),
+        "target": cut(tidy_list(info.get("참가대상") or info.get("응모대상")), 160),
+        "award": cut(info.get("시상내역"), 160),
+        "summary": cut(summary, SUMMARY_MAX),
         "start": iso(start),
         "end": iso(end),
         "officialUrl": homepage,
@@ -997,22 +1019,29 @@ def enrich_thinkgood(item):
         value = _clean(nxt.text())
         if value and label not in info:
             info[label] = value
-    award = None
+    award_parts = []
     total = info.get("총상금") or info.get("총 상금")
     if total and total not in ("0", "-", "없음"):
-        award = total
-    if award is None:
-        kind = info.get("시상종류") or info.get("시상내역")
-        if kind and "없음" not in kind:
-            award = "시상 " + kind
+        award_parts.append("상금 " + total if total[:1].isdigit() else total)
+    kind = info.get("시상종류") or info.get("시상내역")
+    if kind and "없음" not in kind:
+        award_parts.append(kind)
+    first_prize = info.get("시상금(1등)") or info.get("시상금(1등상)") or info.get("1등 상금")
+    if first_prize and "없음" not in first_prize:
+        award_parts.append("1등 " + first_prize)
+    award = " · ".join(dict.fromkeys(award_parts)) or None
     body = root.find(id="contest_content")
+    summary = body.text() if body else None
+    title = item.get("title") or ""
+    if summary and title and summary.startswith(title):
+        summary = summary[len(title):]            # 본문 첫 줄이 제목과 겹치면 덜어낸다
     og = root.find("meta", attrs={"property": "og:image"})
     start, end = parse_range(info.get("접수기간") or info.get("모집기간"))
     return {
-        "organizer": None,
-        "target": cut(info.get("참가자격") or info.get("응모대상"), 160),
-        "award": cut(award, 120),
-        "summary": cut(body.text() if body else None, 400),
+        "organizer": cut(info.get("주최"), 120),
+        "target": cut(tidy_list(info.get("참가자격") or info.get("응모대상")), 160),
+        "award": cut(award, 160),
+        "summary": cut(summary, SUMMARY_MAX),
         "start": iso(start),
         "end": iso(end),
         "officialUrl": homepage,
@@ -1150,7 +1179,10 @@ def enrich_superookie(item):
             if secs.get(lab):
                 return secs[lab]
         return None
-    summary = first("공모주제", "공모내용", "활동내용", "모집내용", "사업소개")
+    # 공모주제만으로는 너무 짧아서, 내용을 설명하는 절을 이어 붙인다
+    summary = " ".join(
+        v for v in (first("공모주제"), first("공모내용"), first("활동내용"), first("모집내용"))
+        if v) or None
     if not summary and secs:
         summary = " · ".join(list(secs.values())[:2])
     official = None
@@ -1163,9 +1195,9 @@ def enrich_superookie(item):
     period = first("접수기간", "모집기간", "모집일정", "접수일정", "신청기간")
     start, end = parse_range(period) if period else (None, None)
     return {
-        "target": cut(first("모집대상", "응모대상", "참가대상", "참가자격"), 160),
-        "award": cut(first("시상내역", "시상", "혜택", "지원내역"), 120),
-        "summary": cut(summary, 400),
+        "target": cut(tidy_list(first("모집대상", "응모대상", "참가대상", "참가자격")), 160),
+        "award": cut(first("시상내역", "시상", "혜택", "지원내역"), 160),
+        "summary": cut(summary, SUMMARY_MAX),
         "officialUrl": official,
         "image_url": og.group(1) if og and og.group(1).startswith("http") else None,
         "start": iso(start),
@@ -1353,10 +1385,19 @@ URL_TEXT = re.compile(r"(?i)https?://[^\s\"'<>]+")
 BARE_URL_TEXT = re.compile(r"(?i)\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s\"'<>]*)?")
 
 
+# HTML 파서가 '&not_...' 같은 쿼리 값을 '¬_...' 로 바꾸는 경우를 되돌린다
+_URL_ENTITY_FIX = {"\u00ac": "&not", "\u00a9": "&copy", "\u00ae": "&reg", "\u00a7": "&sect",
+                   "\u00b6": "&para", "\u00d7": "&times", "\u00b0": "&deg", "\u00b1": "&plusmn"}
+
+
 def normalize_url(raw, blocked_host=None, depth=0):
     if not raw or depth > 2:
         return None
-    s = re.sub(r"\s+", "", str(raw).replace("&amp;", "&")).strip()
+    s = str(raw).replace("&amp;", "&")
+    for bad, good in _URL_ENTITY_FIX.items():
+        if bad in s:
+            s = s.replace(bad, good)
+    s = re.sub(r"\s+", "", s).strip()
     if not s or s.startswith("#") or re.search(r"(?i)javascript:", s):
         return None
     if s.startswith("//"):
@@ -1384,7 +1425,12 @@ def normalize_url(raw, blocked_host=None, depth=0):
         host_ascii = host.encode("idna").decode("ascii")
     except Exception:
         host_ascii = host
-    netloc = host_ascii + ((":" + str(p.port)) if p.port else "")
+    # 화면에 xn--... 대신 한글 주소가 보이도록 되돌린다(브라우저는 둘 다 같은 곳으로 간다)
+    try:
+        host_show = host_ascii.encode("ascii").decode("idna")
+    except Exception:
+        host_show = host_ascii
+    netloc = host_show + ((":" + str(p.port)) if p.port else "")
     return urllib.parse.urlunsplit((p.scheme.lower(), netloc, p.path, p.query, ""))[:1000]
 
 

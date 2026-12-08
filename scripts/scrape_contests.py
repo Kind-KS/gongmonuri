@@ -84,9 +84,9 @@ def to_static(item, first_seen=None):
         "u": item.get("source_url"),
         "ou": item.get("officialUrl") or item.get("official_url"),
         "img": secure_url(item.get("image_url")),
-        "x": cut(item.get("target"), 200),
+        "x": cut(crawler.tidy_list(item.get("target")), 200),
         "aw": cut(item.get("award"), 160),
-        "sm": cut(item.get("summary"), 400),
+        "sm": cut(item.get("summary"), crawler.SUMMARY_MAX),
         "fs": first_seen or today().isoformat(),
     }
 
@@ -101,7 +101,21 @@ def load_previous(path):
         print("[warn] 이전 데이터를 읽지 못했습니다: %r" % (e,), flush=True)
         return []
     items = data.get("items") if isinstance(data, dict) else None
-    return items or []
+    return scrub(items or [])
+
+
+def scrub(items):
+    """예전 수집분에 섞여 들어간 문자열 'None'/'null' 같은 빈 값을 지운다."""
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        for k in ("t", "o", "x", "aw", "sm", "ou", "img", "sd", "ed", "st", "u"):
+            v = it.get(k)
+            if isinstance(v, str):
+                v = v.strip()
+                if not v or v.lower() in crawler.EMPTY_TEXT:
+                    it[k] = None
+    return items
 
 
 def keep_item(it, today_iso, keep_days):
@@ -124,7 +138,7 @@ def merge(previous, fresh, keep_days):
     for it in fresh:
         old = by_id.get(it["id"])
         if old:
-            for key in ("o", "u", "ou", "img", "x", "aw", "sm", "sd", "ed", "ea"):
+            for key in ("o", "u", "ou", "img", "x", "aw", "sm", "sd", "ed", "ea", "et"):
                 if not it.get(key) and old.get(key):
                     it[key] = old[key]
             it["fs"] = old.get("fs") or it["fs"]
@@ -173,7 +187,7 @@ def apply_patch(it, patch):
         it["x"] = cut(patch["target"], 200); changed = True
     if not it.get("aw") and patch.get("award"):
         it["aw"] = cut(patch["award"], 160); changed = True
-    sm = cut(patch.get("summary"), 400)
+    sm = cut(patch.get("summary"), crawler.SUMMARY_MAX)
     if sm and (not it.get("sm") or len(sm) > len(it["sm"]) + 10):
         it["sm"] = sm; changed = True
     if not it.get("img") and patch.get("image_url"):
@@ -187,8 +201,19 @@ def apply_patch(it, patch):
     return changed
 
 
+DETAIL_KEYS = ("sm", "x", "aw", "img")
+
+
+def missing_detail(it):
+    return [k for k in DETAIL_KEYS if not it.get(k)]
+
+
 def attempt_enrich(items, limit):
-    """요약·포스터가 빈 공고만 상세 페이지를 열어 채운다(하루 한 번까지만 재시도)."""
+    """상세(본문·대상·시상·포스터)가 덜 채워진 공고만 상세 페이지를 열어 채운다.
+
+    하루 한 번만 시도하고, 상세 본문(sm)이 들어온 뒤에도 부가 항목이 비어 있으면
+    몇 번 더 시도하되 같은 공고를 계속 붙잡지 않는다(et 횟수 제한).
+    """
     done = 0
     today_iso = today().isoformat()
     for it in items:
@@ -197,13 +222,19 @@ def attempt_enrich(items, limit):
         sk = it.get("sk")
         if sk not in crawler.ENRICHERS:
             continue
-        if it.get("sm") and it.get("img"):
-            continue
         if it.get("ea") == today_iso:
             continue
-        patch = crawler.enrich_item({"source_key": sk, "source_url": it.get("u"), "id": it.get("id")})
+        missing = missing_detail(it)
+        if not missing and it.get("ou"):
+            continue
+        tries = int(it.get("et") or 0)
+        if it.get("sm") and tries >= 3:
+            continue                      # 본문은 있는데 대상·시상만 비어 있는 공고는 3회에서 멈춘다
+        patch = crawler.enrich_item({"source_key": sk, "source_url": it.get("u"),
+                                     "id": it.get("id"), "title": it.get("t")})
         apply_patch(it, patch)
         it["ea"] = today_iso
+        it["et"] = tries + 1
         done += 1
         time.sleep(0.2)
     return done

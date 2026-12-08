@@ -235,6 +235,7 @@ input{font-family:inherit;}
 .msec p{margin:0;font-size:13.5px;line-height:1.65;color:var(--ink-2);white-space:pre-wrap;
   display:-webkit-box;-webkit-line-clamp:12;-webkit-box-orient:vertical;overflow:hidden;}
 .msec p.open{-webkit-line-clamp:unset;display:block;}
+.msec p.muted{color:var(--ink-4);-webkit-line-clamp:unset;display:block;}
 .mmore{margin-top:6px;font-size:12px;font-weight:600;color:var(--primary);}
 .mfoot{display:flex;gap:8px;align-items:center;margin-top:16px;padding-top:4px;}
 .mlink{flex:1 1 auto;display:flex;align-items:center;justify-content:center;height:46px;
@@ -835,9 +836,33 @@ input{font-family:inherit;}
     for(var i=0;i<state.items.length;i++){ if(state.items[i].id===id) return state.items[i]; }
     return null;
   }
+  // 값이 없는 칸은 문자열 'None'/'null' 로 들어와도 빈 값으로 본다
+  function cleanVal(v){
+    if(v==null) return '';
+    var s = String(v).trim();
+    if(!s) return '';
+    if(/^(none|null|undefined|nan|없음|없슴|미정|미상|-{1,2}|n\/a)$/i.test(s)) return '';
+    return s;
+  }
   function prop(k, v){
-    if(!v || /^(없음|없슴|미정|-|n\/a)$/i.test(String(v).trim())) return '';
-    return '<div class="prop"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>';
+    var s = cleanVal(v);
+    if(!s) return '';
+    return '<div class="prop"><span class="k">'+k+'</span><span class="v">'+esc(s)+'</span></div>';
+  }
+  function propLink(k, url, label){
+    if(!url || !/^https?:/i.test(url)) return '';
+    return '<div class="prop"><span class="k">'+k+'</span><span class="v">'+
+      '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(label||url)+'</a></span></div>';
+  }
+  // 상세 본문을 절 표시(■ ● ○ ▶ ※)마다 줄을 바꿔 읽기 쉽게 만든다
+  function fmtSummary(v){
+    var t = cleanVal(v);
+    if(!t) return '';
+    var h = esc(t);
+    h = h.replace(/\s*([■●○▶◆◇◎※])/g, '<br>$1');
+    h = h.replace(/^(<br>)+/, '');
+    h = h.replace(/(<br>\s*){2,}/g, '<br>');
+    return h;
   }
   function openModal(it, keepUrl){
     if(!it) return;
@@ -845,8 +870,11 @@ input{font-family:inherit;}
     var link = linkOf(it);
     var hero = posterOf(it) ? '<div class="mhero"><img src="'+esc(posterOf(it))+'" alt="" referrerpolicy="no-referrer" '+
       'onerror="this.parentNode.style.display=\'none\'"></div>' : '';
-    var summary = it.sm || '';
+    var summary = cleanVal(it.sm);
     var hasLong = summary.length > 260;
+    var official = cleanVal(it.ou);
+    var officialHost = '';
+    try{ officialHost = official ? new URL(official).hostname.replace(/^www\./,'') : ''; }catch(e){ officialHost = ''; }
 
     $('#modalBody').innerHTML = hero +
       '<div class="mbody">'+
@@ -856,13 +884,15 @@ input{font-family:inherit;}
           '<span class="csrc" style="--dot:'+sourceDot(it)+'">'+esc(sourceLabel(it))+'</span></div>'+
         '<h2 class="mtitle" id="mTitle">'+esc(it.t)+'</h2>'+
         '<div class="props">'+
-          prop('주최', esc(it.o||'원문 참고'))+
-          prop('접수기간', esc(period(it).replace(/^접수 /,'')))+
-          prop('대상', esc(it.x||''))+
-          prop('시상', esc(it.aw||''))+
+          prop('주최', it.o||'원문 참고')+
+          prop('접수기간', period(it).replace(/^접수 /,''))+
+          prop('대상', it.x)+
+          prop('시상', it.aw)+
+          propLink('공식 페이지', official, officialHost || official)+
         '</div>'+
         (summary ? '<div class="msec"><h3>공모 내용</h3><p id="mSummary" class="'+(hasLong?'':'open')+'">'+
-            esc(summary)+'</p>'+(hasLong?'<button class="mmore" id="mMore" type="button">더 보기</button>':'')+'</div>' : '')+
+            fmtSummary(summary)+'</p>'+(hasLong?'<button class="mmore" id="mMore" type="button">더 보기</button>':'')+'</div>'
+          : '<div class="msec"><h3>공모 내용</h3><p class="open muted">상세 내용이 아직 모이지 않았습니다. 아래 원문 공고에서 확인해 주세요.</p></div>')+
         (it.u && it.ou && it.u!==it.ou
           ? '<div class="msec"><h3>출처</h3><p class="open">'+esc(sourceLabel(it))+
             ' · <a href="'+esc(it.u)+'" target="_blank" rel="noopener noreferrer" style="color:var(--primary);font-weight:600">수집 사이트의 공고 페이지 ↗</a></p></div>'
