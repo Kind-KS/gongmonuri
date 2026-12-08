@@ -873,8 +873,9 @@ input{font-family:inherit;}
     var summary = cleanVal(it.sm);
     var hasLong = summary.length > 260;
     var official = cleanVal(it.ou);
-    var officialHost = '';
-    try{ officialHost = official ? new URL(official).hostname.replace(/^www\./,'') : ''; }catch(e){ officialHost = ''; }
+    // URL.hostname 은 한글 주소를 xn--... 로 바꿔 주므로, 보이는 글자 그대로의 호스트를 쓴다
+    var hostMatch = official ? official.match(/^https?:\/\/([^\/?#]+)/i) : null;
+    var officialHost = hostMatch ? hostMatch[1].replace(/^www\./,'') : '';
 
     $('#modalBody').innerHTML = hero +
       '<div class="mbody">'+
