@@ -32,8 +32,13 @@ KST = crawler.KST
 DEFAULT_OUT = os.path.join(ROOT_DIR, "data", "contests.json")
 
 # 수집 순서: 중복 제거에서 먼저 들어온 쪽이 대표가 된다(상세가 잘 채워지는 곳을 앞에).
-SOURCE_ORDER = ["contestkorea", "thinkgood", "wevity", "superookie", "fsc", "fss", "kbi"]
+SOURCE_ORDER = list(crawler.SOURCE_PRIORITY)
 DEFAULT_PAGES = {"contestkorea": 3, "thinkgood": 3, "wevity": 4, "superookie": 3}
+
+# 짧은 키(data/contests.json)에서 중복 항목의 값을 옮길 때 보는 칸
+STATIC_FIELDS = {"organizer": ("o",), "target": ("x",), "award": ("aw",),
+                 "summary": ("sm",), "image_url": ("img",), "officialUrl": ("ou",),
+                 "source_url": ("u",)}
 
 
 def today():
@@ -129,8 +134,30 @@ def keep_item(it, today_iso, keep_days):
     return (today().toordinal() - fs.toordinal()) <= keep_days
 
 
+def _filled(it):
+    """상세 칸이 얼마나 채워졌는지 — 같은 공모전이면 더 채워진 쪽을 남긴다."""
+    return sum(1 for k in ("o", "ou", "img", "x", "aw", "sm") if it.get(k))
+
+
+def absorb_static(target, other):
+    """버릴 중복 공고에만 있는 값으로 남길 공고의 빈 칸을 채운다(짧은 키)."""
+    crawler.absorb_fields(target, other, aliases=STATIC_FIELDS, start_key="sd", end_key="ed")
+    if other.get("fs") and (not target.get("fs") or other["fs"] < target["fs"]):
+        target["fs"] = other["fs"]                 # 처음 본 날은 이른 쪽
+    if other.get("ea") and (not target.get("ea") or other["ea"] > target["ea"]):
+        target["ea"] = other["ea"]                 # 상세 보강은 최근 시도 기준
+    tries = max(int(target.get("et") or 0), int(other.get("et") or 0))
+    if tries:
+        target["et"] = tries
+    return target
+
+
 def merge(previous, fresh, keep_days):
-    """새로 수집한 것 우선, 이전 데이터는 빈 칸만 채우고 마감 전까지 유지."""
+    """새로 수집한 것 우선, 이전 데이터는 빈 칸만 채우고 마감 전까지 유지.
+
+    마지막에 같은 공모전이 사이트만 바뀐 채 두 번 들어온 것을 한 건으로 합친다
+    (제목·공식 주소가 같거나, 마감이 같고 제목 알맹이가 같은 경우).
+    """
     by_id = {}
     for it in previous:
         if isinstance(it, dict) and it.get("id"):
@@ -146,18 +173,20 @@ def merge(previous, fresh, keep_days):
 
     today_iso = today().isoformat()
     items = [it for it in by_id.values() if keep_item(it, today_iso, keep_days)]
+    items.sort(key=lambda x: (x.get("ed") or "9999-12-31", x.get("t") or ""))
 
-    # 같은 공모전이 사이트만 바뀐 채 두 번 들어오는 경우를 한 번 더 걸러 낸다
-    seen, out = {}, []
-    for it in sorted(items, key=lambda x: (x.get("ed") or "9999-12-31", x.get("t") or "")):
-        dk = crawler.dedupe_key(it.get("t"))
-        if dk and dk in seen:
-            continue
-        if dk:
-            seen[dk] = it["id"]
-        out.append(it)
-    out.sort(key=lambda x: (x.get("ed") or "9999-12-31", x.get("t") or ""))
-    return out
+    # 같은 공모전이 사이트만 바뀐 채 두 번 들어오는 경우를 한 건으로 걸러 낸다
+    kept, merged = crawler.dedupe_items(
+        items,
+        view=crawler.static_view,
+        rank=lambda it: (crawler.source_rank(it.get("sk")), -_filled(it)),
+        absorb=absorb_static,
+        label=lambda it: it.get("id"),
+    )
+    if merged:
+        print("같은 공모전 %d건을 한 건으로 합쳤습니다" % len(merged), flush=True)
+    kept.sort(key=lambda x: (x.get("ed") or "9999-12-31", x.get("t") or ""))
+    return kept
 
 
 def build_payload(items):
@@ -287,32 +316,35 @@ def main(argv=None):
         return 0
 
     started = time.time()
-    by_id, index, loose, report = {}, {}, [], []
+    pool, report = [], []
     for key in keys:
         pages = args.pages or DEFAULT_PAGES.get(key, 2)
         items, rep = crawler.collect_source(key, pages=pages, search=True, detail=True)
-        added = 0
-        for it in items:
-            dk = crawler.dedupe_key(it["title"])
-            owner = crawler.find_owner(index, dk, it["id"])
-            if not owner and it["source_key"] == "superookie":
-                lk = crawler.loose_key(it["title"])
-                owner = crawler.find_loose_owner(loose, lk, crawler.years_of(it["title"]), it["id"])
-            if owner:
-                continue
-            by_id[it["id"]] = it
-            if dk:
-                index[dk] = it["id"]
-            loose.append((crawler.loose_key(it["title"]), crawler.years_of(it["title"]), it["id"]))
-            added += 1
-        rep["added"] = added
         rep["items"] = len(items)
+        pool.extend(items)
         report.append(rep)
-        print("수집 %-12s %3d건(중복 제외 후 %3d건) %5.1fs%s"
-              % (crawler.SOURCE_NAMES.get(key, key), len(items), added, rep.get("elapsed") or 0,
-                 (" / " + rep["error"]) if rep.get("error") else ""), flush=True)
 
-    fresh = list(by_id.values())
+    # 사이트만 바뀐 같은 공모전은 한 건으로 모은다(소스 순서가 앞인 쪽이 대표)
+    kept, merged = crawler.dedupe_items(
+        pool,
+        view=crawler.item_view,
+        rank=lambda it: (crawler.source_rank(it.get("source_key")), -crawler.item_filled(it)),
+        absorb=crawler.absorb_fields,
+        label=lambda it: it.get("id"),
+    )
+    counts = {}
+    for it in kept:
+        counts[it.get("source_key")] = counts.get(it.get("source_key"), 0) + 1
+    for rep in report:
+        rep["added"] = counts.get(rep.get("source"), 0)
+        print("수집 %-12s %3d건(중복 제외 후 %3d건) %5.1fs%s"
+              % (crawler.SOURCE_NAMES.get(rep["source"], rep["source"]), rep["items"],
+                 rep["added"], rep.get("elapsed") or 0,
+                 (" / " + rep["error"]) if rep.get("error") else ""), flush=True)
+    if merged:
+        print("사이트만 바뀐 같은 공모전 %d건을 한 건으로 합쳤습니다" % len(merged), flush=True)
+
+    fresh = kept
 
     # 상세 보강으로 주최·기간이 바뀌었을 수 있어 분류를 다시 계산한다
     for it in fresh:

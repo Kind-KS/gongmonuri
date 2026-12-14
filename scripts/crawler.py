@@ -14,6 +14,7 @@
     collect_source(key, ...) -> (items, report)
 """
 import datetime
+import functools
 import html as html_mod
 from html import unescape as _html_unescape
 import json
@@ -41,6 +42,9 @@ SOURCE_NAMES = {
 }
 
 SOURCE_KEYS = ["contestkorea", "thinkgood", "wevity", "superookie", "fsc", "fss", "kbi"]
+
+# 중복 제거에서 대표가 되는 순서(앞일수록 대표) — 상세가 잘 채워지는 곳을 앞에 둔다
+SOURCE_PRIORITY = list(SOURCE_KEYS)
 
 # 새로고침(10초 제한)에서 소스 묶음으로 부를 때 쓰는 이름
 SOURCE_GROUPS = {
@@ -1508,6 +1512,325 @@ def find_loose_owner(index, lk, years, self_id):
 
 
 # =====================================================================
+#  같은 공모전인지 견주기 — 사이트만 바뀐 같은 공고를 한 건으로 모은다
+# =====================================================================
+
+# 제목에서 빼고 견주는 말 — 어느 사이트에나 붙는 껍데기와 숫자 표기
+_TITLE_NOISE = (
+    re.compile(r"20\d{2}\s*[~～\-–—]\s*20\d{2}"),                        # 2026-2027
+    re.compile(r"20\d{2}\s*년\s*\d{1,2}\s*월(?:\s*\d{1,2}\s*일)?"),       # 2026년 12월 20일
+    re.compile(r"20\d{2}\s*[./\-]\s*\d{1,2}\s*[./\-]\s*\d{1,2}\s*일?"),  # 2026.12.20
+    re.compile(r"['’`]?\s*\d{2}\s*[./\-]\s*\d{1,2}\s*[./\-]\s*\d{1,2}"),  # ~'26.12.20
+    re.compile(r"20\d{2}\s*년?"),                                          # 2026, 2026년
+    re.compile(r"제?\s*\d{1,4}\s*회"),                                      # 제6회, 6회
+    re.compile(r"제\s*\d{1,3}\s*차"),                                       # 제1차
+    re.compile(r"제?\s*\d{1,3}\s*기"),                                       # 제5기, 15기
+    re.compile(r"참가비\s*있음"),
+    re.compile(r"참가자\s*모집|참가팀\s*모집|참가\s*모집|모집\s*공고|모집|공고"),
+    re.compile(r"공모전|공모|콘테스트|컨테스트"),
+    re.compile(r"개최|진행|접수|신청|출품|응모|안내|선발"),
+    re.compile(r"대학\(원\)생|대학생|대학원생"),
+)
+
+# 견줄 때 의미가 없는 낱말(위 규칙으로 다 걷어내지 못한 것)
+_TITLE_STOP = frozenset("""
+    공모 공모전 콘테스트 모집 참가 참가자 참가팀 응모 출품 접수 신청 공고 개최 진행 안내 선발
+    대학생 대학원생 참가비 있음 및 그리고 위한 대한 관련 통한 최대 총
+    the and for with of in on a an to
+""".split())
+
+_JAMO_ONLY = re.compile(r"^[ㄱ-ㅎㅏ-ㅣ\u1100-\u11ff]+$")
+
+
+def _title_tokens(title):
+    s = unicodedata.normalize("NFKC", title or "").lower()
+    s = s.replace("컨텐츠", "콘텐츠").replace("쟈", "자")
+    s = re.sub(r"㈜|\(주\)|주식회사", " ", s)
+    for pat in _TITLE_NOISE:
+        s = pat.sub(" ", s)
+    s = re.sub(r"[^0-9a-z가-힣ㄱ-ㅎㅏ-ㅣ\u1100-\u11ff]+", " ", s)
+    out = []
+    for t in s.split():
+        if len(t) < 2 or t.isdigit() or t in _TITLE_STOP or t in out:
+            continue
+        out.append(t)
+    return out
+
+
+@functools.lru_cache(maxsize=8192)
+def title_core(title):
+    """제목에서 껍데기를 걷어낸 알맹이 — 낱말 묶음과 붙여 쓴 문자열.
+
+    같은 공모전이라도 사이트마다 연도·회차·'참가자 모집'·'대학생'·'참가비 있음'을
+    붙였다 뗐다 하고, '컨텐츠/콘텐츠'·'자뎅/쟈뎅'처럼 적는 법이 다르다.
+    """
+    toks = _title_tokens(title)
+    return {"tokens": tuple(toks), "set": frozenset(toks), "compact": "".join(toks)}
+
+
+# 공식 페이지 주소 비교 — 수집 사이트 자신의 주소는 공식 페이지가 아니다
+_SOURCE_HOSTS = ("wevity.com", "contestkorea.com", "thinkgood.co.kr", "superookie.com")
+# 한 곳에 여러 공모전이 올라가는 판(블로그·폼·SNS) — 주소만으로 같은 공고라 하지 않는다
+_HUB_HOSTS = ("instagram.com", "blog.naver.com", "cafe.naver.com", "m.site.naver.com",
+              "forms.gle", "docs.google.com", "cafe.daum.net", "youtube.com", "facebook.com",
+              "x.com", "twitter.com", "tistory.com", "brunch.co.kr", "post.naver.com",
+              "linktr.ee", "notion.site", "google.com", "naver.com", "daum.net")
+_ROOTISH_PATH = re.compile(r"^/?(?:index|main|home|default)?(?:\.(?:html?|php|do|jsp|asp))?/?$")
+
+
+def _url_host(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return "", ""
+    if not re.match(r"(?i)https?://", s):
+        s = "https://" + s
+    try:
+        p = urllib.parse.urlsplit(s)
+    except Exception:                          # noqa: BLE001
+        return "", ""
+    host = (p.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host, p.path
+
+
+def official_url_key(raw):
+    """공식 페이지 주소를 견줄 수 있는 열쇠로 바꾼다.
+
+    http/https·www·끝의 / 만 다듬고 물음표 뒤 값은 그대로 둔다(게시판 한 페이지에
+    여러 공고가 있어 no=·idx= 같은 값이 다르면 다른 공고다).
+    홈페이지 대문처럼 어느 공고인지 알 수 없는 주소는 None.
+    """
+    if not raw:
+        return None
+    host, path = _url_host(raw)
+    if not host or "." not in host:
+        return None
+    if any(host == h or host.endswith("." + h) for h in _SOURCE_HOSTS):
+        return None
+    s = str(raw).strip()
+    if not re.match(r"(?i)https?://", s):
+        s = "https://" + s
+    try:
+        query = urllib.parse.urlsplit(s).query
+    except Exception:                          # noqa: BLE001
+        query = ""
+    path = path.rstrip("/")
+    if (not path or _ROOTISH_PATH.match(path)) and not query:
+        return None
+    return host + path + (("?" + query) if query else "")
+
+
+def _brand_host(raw):
+    """공모전 하나를 가리키는 회사·기관 홈페이지의 호스트(블로그·폼·SNS 는 None)."""
+    host, _ = _url_host(raw)
+    if not host or "." not in host:
+        return None
+    if any(host == h or host.endswith("." + h) for h in _SOURCE_HOSTS + _HUB_HOSTS):
+        return None
+    return host
+
+
+def _org_key(raw):
+    s = unicodedata.normalize("NFKC", raw or "").lower()
+    s = re.sub(r"㈜|\(주\)|\(사\)|주식회사|사단법인|재단법인", "", s)
+    s = re.sub(r"[^0-9a-z가-힣]", "", s)
+    if len(s) < 2 or s in ("없음", "주최자", "미정", "기타", "주관", "주최"):
+        return None
+    return s
+
+
+def _host_label(raw):
+    """공식 페이지 호스트에서 딴 회사·브랜드 이름(adobaRo, eobooks 처럼)."""
+    host = _brand_host(raw)
+    if not host:
+        return None
+    parts = [p for p in host.split(".") if p]
+    if len(parts) < 2:
+        return None
+    label = parts[-2]
+    return label if len(label) >= 4 and label.isalnum() and not label.isdigit() else None
+
+
+def _date_of(v):
+    if not v:
+        return None
+    try:
+        return datetime.date.fromisoformat(str(v)[:10])
+    except Exception:                          # noqa: BLE001
+        return None
+
+
+def _day_gap(a, b):
+    da, db = _date_of(a), _date_of(b)
+    if not da or not db:
+        return None
+    return abs((da - db).days)
+
+
+# 마감일이 이만큼 안쪽이면 같은 공모전으로 본다(사이트마다 하루이틀 다르게 적는다)
+DEDUPE_DAY_GAP = 3
+# 뼈대가 글자까지 같은데 마감이 이보다 벌어지면 다른 회차로 본다
+DEDUPE_SAME_DAYS = 120
+
+
+def same_contest(a, b):
+    """두 공고가 같은 공모전이면 근거 이름을, 아니면 None 을 돌려준다.
+
+    a·b 는 {'title','end','ou','org'} 를 담은 dict(item_view·static_view 참고).
+    이름이 비슷하다는 것만으로는 합치지 않는다 — '부암국제음악콩쿠르'와
+    '빈국제음악콩쿠르', '문학동아 신인상'과 '5·18문학상 신인상'은 다른 공모전이다.
+    """
+    ta, tb = a.get("title") or "", b.get("title") or ""
+    if not ta or not tb:
+        return None
+    ya, yb = years_of(ta), years_of(tb)
+    years_ok = not (ya and yb and not (ya & yb))
+    org_ok = _same_org(a.get("org"), b.get("org"))
+    gap = _day_gap(a.get("end"), b.get("end"))
+    near = gap is not None and gap <= DEDUPE_DAY_GAP
+
+    # 1) 공식 페이지 주소가 같다
+    ka, kb = official_url_key(a.get("ou")), official_url_key(b.get("ou"))
+    if ka and ka == kb and (years_ok or org_ok or gap is None or gap <= 30):
+        return "official-url"
+    # 2) 회사·기관 홈페이지가 같고 주최·마감까지 같다(영문·국문 제목이 다른 경우)
+    ha = _brand_host(a.get("ou"))
+    if ha and ha == _brand_host(b.get("ou")) and org_ok and gap == 0:
+        return "official-host"
+
+    if ya and yb and not (ya & yb) and not org_ok:
+        return None                            # 연도가 다르면 다른 회차(주최가 같으면 예외)
+
+    ca, cb = title_core(ta), title_core(tb)
+    A, B = ca["set"], cb["set"]
+    if not A or not B:
+        return None
+
+    # 3) 띄어쓰기만 다른 같은 제목
+    if ca["compact"] == cb["compact"] and len(ca["compact"]) >= 6:
+        if gap is None or gap <= DEDUPE_SAME_DAYS:
+            return "title-equal"
+    if len(ca["compact"]) <= len(cb["compact"]):
+        small, big, cs, cl = A, B, ca["compact"], cb["compact"]
+    else:
+        small, big, cs, cl = B, A, cb["compact"], ca["compact"]
+
+    # 4) 한쪽 제목이 다른 쪽을 통째로 담고 있다(부제·주최를 덧붙인 경우)
+    if near and len(cs) >= 6 and len(small) >= 2 and cs in cl:
+        return "title-contained"
+    # 5) 낱말은 다 들어 있는데 순서만 다르다
+    if near and small and small <= big and (len(small) >= 2 or max(len(t) for t in small) >= 5):
+        return "title-tokens"
+    # 6) 낱말 대부분이 겹친다(띄어쓰기·조사 차이)
+    inter = A & B
+    m = min(len(A), len(B))
+    if near and m >= 3 and len(inter) >= 3 and len(inter) / m >= 0.7:
+        return "title-overlap"
+    # 7) 초성 약어(ㅂㅇㅅㅁ)처럼 그 공모전에만 쓰는 낱말이 겹친다
+    if near and len(inter) >= 2 and any(_JAMO_ONLY.match(t) and len(t) >= 2 for t in inter):
+        return "title-jamo"
+    # 8) 한쪽 공식 주소의 회사 이름이 다른 쪽 제목·주최에 그대로 보인다
+    #    (adobaRo AI 숏폼 공모전 ↔ 2027 Beyond Your Imagination AI 숏폼 콘테스트)
+    if near:
+        for raw, otitle, oorg in ((a.get("ou"), tb, b.get("org")),
+                                  (b.get("ou"), ta, a.get("org"))):
+            label = _host_label(raw)
+            if not label:
+                continue
+            blob = title_core(otitle)["compact"] + (_org_key(oorg) or "")
+            if label in blob:
+                return "official-brand"
+    return None
+
+
+def _same_org(x, y):
+    a, b = _org_key(x), _org_key(y)
+    return bool(a and b and a == b)
+
+
+def item_view(it):
+    """수집기 항목 → 중복 판단에 쓰는 값(제목·마감·공식주소·주최)."""
+    return {"title": it.get("title"), "end": it.get("end"),
+            "ou": it.get("officialUrl") or it.get("official_url"),
+            "org": it.get("organizer")}
+
+
+def static_view(it):
+    """data/contests.json 의 짧은 키 항목 → 중복 판단에 쓰는 값."""
+    return {"title": it.get("t"), "end": it.get("ed"),
+            "ou": it.get("ou"), "org": it.get("o")}
+
+
+def source_rank(key):
+    try:
+        return SOURCE_PRIORITY.index(key)
+    except ValueError:
+        return len(SOURCE_PRIORITY)
+
+
+# 남길 항목의 빈 칸을 버릴 항목의 값으로 채울 때 보는 칸
+ITEM_FIELDS = {"organizer": ("organizer",), "target": ("target",), "award": ("award",),
+               "summary": ("summary",), "image_url": ("image_url",),
+               "officialUrl": ("officialUrl", "official_url"), "source_url": ("source_url",)}
+
+
+def absorb_fields(target, other, aliases=None, start_key="start", end_key="end"):
+    """버릴 중복 공고에만 있는 값으로 남길 공고의 빈 칸을 채운다.
+
+    기간은 마감이 늦은 쪽, 시작이 빠른 쪽을 남긴다(한 사이트가 사전등록만 적어
+    마감을 일찍 적는 경우가 있어, 늦은 쪽을 남겨야 접수중인 공고가 사라지지 않는다).
+    """
+    for name, keys in (aliases or ITEM_FIELDS).items():
+        for k in keys:
+            if not target.get(k) and other.get(k):
+                target[k] = other[k]
+                break
+    ends = [str(target.get(end_key))[:10]] if target.get(end_key) else []
+    if other.get(end_key):
+        ends.append(str(other.get(end_key))[:10])
+    if ends:
+        target[end_key] = max(ends)
+    starts = [str(target.get(start_key))[:10]] if target.get(start_key) else []
+    if other.get(start_key):
+        starts.append(str(other.get(start_key))[:10])
+    if starts:
+        target[start_key] = min(starts)
+    return target
+
+
+def dedupe_items(items, view=None, rank=None, absorb=None, label=None):
+    """같은 공모전이면 한 건만 남긴다.
+
+    rank(item) 이 작을수록 대표가 된다(같으면 먼저 온 항목). absorb(남길 항목, 버릴 항목)로
+    버리는 쪽에만 있는 값(공식주소·포스터·상세)을 남기는 쪽에 채운다.
+    돌려주는 값은 (남긴 목록, 합친 기록 목록).
+    """
+    view = view or item_view
+    rank = rank or (lambda it: 0)
+    label = label or (lambda it: it.get("id") or it.get("t"))
+    ordered = sorted(items, key=rank)          # 안정 정렬이라 같은 순위는 먼저 온 쪽이 대표
+    kept, seen, merged = [], [], []
+    for it in ordered:
+        v = view(it)
+        hit = None
+        for kv, owner in seen:
+            reason = same_contest(v, kv)
+            if reason:
+                hit = (owner, reason)
+                break
+        if hit:
+            owner, reason = hit
+            if absorb:
+                absorb(owner, it)
+            merged.append({"kept": label(owner), "dropped": label(it), "reason": reason})
+            continue
+        kept.append(it)
+        seen.append((v, it))
+    return kept, merged
+
+
+# =====================================================================
 #  전체 수집
 # =====================================================================
 
@@ -1593,45 +1916,52 @@ def apply_detail(item, patch):
     return changed
 
 
+def item_filled(it):
+    """상세 칸이 얼마나 채워졌는지 — 같은 공모전이면 더 채워진 쪽을 남긴다."""
+    return sum(1 for k in ("organizer", "officialUrl", "image_url", "target", "award", "summary")
+               if it.get(k))
+
+
+def dedupe_collected(pool):
+    """수집한 항목 전체에서 사이트만 바른 같은 공모전을 한 건으로 모은다."""
+    return dedupe_items(pool, view=item_view,
+                        rank=lambda it: (source_rank(it.get("source_key")), -item_filled(it)),
+                        absorb=absorb_fields, label=lambda it: it.get("id"))
+
+
 def collect_all(pages=None, search=True, enrich=True, enrich_limit=400, deadline=None,
                 on_source=None, log=None):
     """모든 소스를 순서대로 수집하고 중복을 제거해 하나의 목록으로 돌려준다."""
-    order = ["contestkorea", "thinkgood", "wevity", "superookie", "fsc", "fss", "kbi"]
+    order = list(SOURCE_PRIORITY)
     pages_of = {"wevity": (pages or 4), "contestkorea": (pages or 3), "thinkgood": (pages or 3),
                 "superookie": (pages or 3)}
-    by_id, index, report = {}, {}, []
-    loose = []
+    pool, report = [], []
     for key in order:
         if deadline and time.time() > deadline:
             break
         items, rep = collect_source(key, pages_of.get(key), search=search,
                                     detail=True, deadline=deadline)
-        added = 0
-        for it in items:
-            dk = dedupe_key(it["title"])
-            owner = find_owner(index, dk, it["id"])
-            if not owner and it["source_key"] == "superookie":
-                # 슈퍼루키는 다른 사이트 공고를 그대로 모아 보여 주므로 느슨한 제목 대조를 한 번 더 한다
-                lk = loose_key(it["title"])
-                owner = find_loose_owner(loose, lk, years_of(it["title"]), it["id"])
-            if owner:
-                continue
-            by_id[it["id"]] = it
-            if dk:
-                index[dk] = it["id"]
-            loose.append((loose_key(it["title"]), years_of(it["title"]), it["id"]))
-            added += 1
-        rep["added"] = added
         rep["items"] = len(items)
+        pool.extend(items)
         report.append(rep)
+
+    kept, merged = dedupe_collected(pool)
+    counts = {}
+    for it in kept:
+        key = it.get("source_key")
+        counts[key] = counts.get(key, 0) + 1
+    for rep in report:
+        rep["added"] = counts.get(rep["source"], 0)
         if log:
             log("수집 %s — %d건(중복 제외 후 %d건) %.1fs%s"
-                % (SOURCE_NAMES.get(key, key), len(items), added, rep["elapsed"],
-                   (" / " + rep["error"]) if rep["error"] else ""))
+                % (SOURCE_NAMES.get(rep["source"], rep["source"]), rep["items"], rep["added"],
+                   rep["elapsed"], (" / " + rep["error"]) if rep["error"] else ""))
         if on_source:
-            on_source(key, rep)
+            on_source(rep["source"], rep)
+    if merged and log:
+        log("사이트만 바른 같은 공모전 %d건을 한 건으로 합쳤다" % len(merged))
 
-    items = list(by_id.values())
+    items = kept
     items.sort(key=lambda x: (x.get("end") or "9999-12-31", x.get("title") or ""))
     if enrich and enrich_limit > 0:
         done = 0
