@@ -481,6 +481,15 @@ input{font-family:inherit;}
     return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
       .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
   }
+  // 링크는 http(s) 주소만 허용한다(외부 수집 값이 javascript: 등으로 들어와도 실행하지 않도록).
+  function safeHref(u){
+    var s = String(u==null?'':u).trim();
+    return /^https?:\/\//i.test(s) && !/[\u0000-\u001f\u007f]/.test(s) ? s : '';
+  }
+  function safeImg(u){
+    var s = String(u==null?'':u).trim();
+    return /^https:\/\//i.test(s) && !/[\u0000-\u001f\u007f]/.test(s) ? s : '';
+  }
   function pad(n){ return (n<10?'0':'')+n; }
   function todayStr(){
     var d = new Date();
@@ -513,10 +522,10 @@ input{font-family:inherit;}
     if(s) return '접수 '+s.replace(/-/g,'.')+' ~';
     return '접수기간 미정';
   }
-  function posterOf(it){ return it.img || ''; }
+  function posterOf(it){ return safeImg(it.img); }
   function sourceLabel(it){ return it.sn || SOURCE_NAMES[it.sk] || '공모전'; }
   function sourceDot(it){ return SOURCE_DOTS[it.sk] || '#a39e98'; }
-  function linkOf(it){ return it.ou || it.u || ''; }
+  function linkOf(it){ return safeHref(it.ou) || safeHref(it.u); }
 
   function toast(msg, ms){
     var el = $('#toast');
@@ -850,7 +859,8 @@ input{font-family:inherit;}
     return '<div class="prop"><span class="k">'+k+'</span><span class="v">'+esc(s)+'</span></div>';
   }
   function propLink(k, url, label){
-    if(!url || !/^https?:/i.test(url)) return '';
+    url = safeHref(url);
+    if(!url) return '';
     return '<div class="prop"><span class="k">'+k+'</span><span class="v">'+
       '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(label||url)+'</a></span></div>';
   }
@@ -894,13 +904,13 @@ input{font-family:inherit;}
         (summary ? '<div class="msec"><h3>공모 내용</h3><p id="mSummary" class="'+(hasLong?'':'open')+'">'+
             fmtSummary(summary)+'</p>'+(hasLong?'<button class="mmore" id="mMore" type="button">더 보기</button>':'')+'</div>'
           : '<div class="msec"><h3>공모 내용</h3><p class="open muted">상세 내용이 아직 모이지 않았습니다. 아래 원문 공고에서 확인해 주세요.</p></div>')+
-        (it.u && it.ou && it.u!==it.ou
+        (safeHref(it.u) && it.ou && it.u!==it.ou
           ? '<div class="msec"><h3>출처</h3><p class="open">'+esc(sourceLabel(it))+
-            ' · <a href="'+esc(it.u)+'" target="_blank" rel="noopener noreferrer" style="color:var(--primary);font-weight:600">수집 사이트의 공고 페이지 ↗</a></p></div>'
+            ' · <a href="'+esc(safeHref(it.u))+'" target="_blank" rel="noopener noreferrer" style="color:var(--primary);font-weight:600">수집 사이트의 공고 페이지 ↗</a></p></div>'
           : '')+
         '<div class="mfoot">'+
           (link ? '<a class="mlink" id="mLink" data-url="'+esc(link)+'" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer" '+
-                  'style="color:#fff">'+(it.ou?'원문 공고 보기 ↗':'출처 페이지에서 보기 ↗')+'</a>'
+                  'style="color:#fff">'+(safeHref(it.ou)?'원문 공고 보기 ↗':'출처 페이지에서 보기 ↗')+'</a>'
                 : '<span class="mlink off">원문 링크 없음</span>')+
           (link ? '<button class="mcopy" id="mCopy" type="button" aria-label="공고 주소 복사" title="공고 주소 복사">⧉</button>' : '')+
           '<button class="mstar'+(isFav(it.id)?' on':'')+'" id="mFav" data-id="'+esc(it.id)+'" type="button" '+
