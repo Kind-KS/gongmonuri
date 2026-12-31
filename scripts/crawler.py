@@ -1063,11 +1063,16 @@ SR_DETAIL = SR_BASE + "/activities/%s"
 SR_FLIGHT = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
 SR_ID = re.compile(r'"data-activity-id":"([0-9a-z]{8,64})"')
 SR_TITLE = re.compile(r'"data-activity-title":"((?:[^"\\]|\\.)*)"')
-SR_HOST = re.compile(r'"className":"mt-0\.5 truncate text-body-small text-neutral-secondary",'
+# 2027-01 개편: 주최 줄의 글자 클래스가 text-body-small → text-body-medium, 상태·D-day 는
+# 'mt-stack-sm flex items-start justify-between' 안의 <p class="flex min-w-0 flex-wrap ...">
+# 첫 span 으로 옮겨졌다(지난 공고는 text-neutral-tertiary). 이전 마크업도 함께 받는다.
+SR_HOST = re.compile(r'"className":"mt-[0-9.]+ truncate text-body-(?:small|medium) text-neutral-(?:secondary|tertiary)",'
                      r'"children":"((?:[^"\\]|\\.)*)"')
-SR_STATUS = re.compile(r'"className":"mt-stack-sm flex flex-wrap items-baseline gap-x-inline-sm '
-                       r'text-title-2extra-small","children":\[\["\$","span",null,'
-                       r'\{"className":"([^"]+)","children":"((?:[^"\\]|\\.)*)"')
+SR_STATUS = re.compile(r'"className":"(?:(?:mt-stack-sm )?flex (?:min-w-0 )?flex-wrap )items-baseline '
+                       r'gap-x-inline-sm text-title-2extra-small","children":\[\["\$","span",null,'
+                       r'\{"className":"[^"]+","children":"((?:[^"\\]|\\.)*)"')
+# 유료 상단 광고 카드('AD' 배지, entry_point=paid_top_slot)는 공모전 목록에서 뺀다
+SR_AD = re.compile(r'entry_point=paid_top_slot|"children":\["AD",')
 SR_BODY_REF = re.compile(r'\],"(\$L[0-9a-f]+)"\]')
 SR_LABEL_ROW = re.compile(r'(?m)^([0-9a-f]{1,4}):(\[.*)$')
 SR_DDAY = re.compile(r"^D-(\d+)$")
@@ -1101,6 +1106,8 @@ def _sr_cards(html_text, base_day):
         tm = SR_TITLE.search(seg)
         if not idm or not tm:
             continue
+        if SR_AD.search(seg):
+            continue
         public_id = idm.group(1)
         title = cut(_unesc(tm.group(1)), 300)
         if not title:
@@ -1118,7 +1125,7 @@ def _sr_cards(html_text, base_day):
             if status is None:
                 m = SR_STATUS.search(body)
                 if m:
-                    status = _clean(_unesc(m.group(2)))
+                    status = _clean(_unesc(m.group(1)))
         dday, past = _sr_dday(status)
         cards.append({"id": public_id, "title": title, "organizer": host,
                       "status": status, "dday": dday, "past": past,
@@ -1154,6 +1161,10 @@ def collect_superookie(pages=3, deadline=None):
         cards = _sr_cards(html_text, base_day)
         if not cards:
             break
+        if all(c["dday"] is None and not c["past"] for c in cards):
+            # 카드는 읽혔는데 상태(D-day/마감)를 하나도 못 읽었다 = 마크업이 또 바뀌었다
+            print("[warn] 슈퍼루키 목록 %d페이지 카드 %d장에서 상태를 읽지 못했습니다 — 마크업 확인 필요"
+                  % (page, len(cards)), flush=True)
         for c in cards:
             if c["past"] or c["dday"] is None:
                 continue
